@@ -5,7 +5,7 @@ meta:
   provider: "Ricursive Intelligence"
   description: "Ricursive's Ripple-65B Preview, a dense 65B model for reasoning and agentic coding with hybrid sliding-window and NoPE full attention, tool calling, and a DFlash2 speculative drafter."
   date_added: 2026-11-04
-  date_updated: 2026-11-17
+  date_updated: 2026-11-25
   tasks:
     - text
   related_recipes: []
@@ -15,7 +15,7 @@ meta:
     mi355x: verified
   default_hardware: b300
   default_variant:
-    amd: bf16
+    amd: nvfp4
 
 model:
   model_id: "ricursiveAI/Ripple-65B-Preview"
@@ -64,6 +64,23 @@ variants:
     # Mixed precision, sized from the checkpoint: 57.2 GB × 1.2.
     vram_minimum_gb: 69
     description: "ModelOpt NVFP4 MLPs; attention, embeddings and LM head in BF16."
+    hardware_overrides:
+      # v0.34.0 predates the online NVFP4->MXFP4 conversion (#61620, merged
+      # 2026-11-20), so the AMD NVFP4 path needs a newer image.
+      mi350x:
+        docker_image: "vllm/vllm-openai-rocm:nightly"
+      mi355x:
+        docker_image: "vllm/vllm-openai-rocm:nightly"
+      # ROCm has no native NVFP4 GEMM. Convert the NVFP4 MLPs to MXFP4 at load
+      # time (AiterMxfp4LinearKernel); attention stays BF16.
+      amd:
+        extra_args:
+          - "--quantization-config.targets"
+          - '{"*mlp*": "mxfp4"}'
+          # The NVFP4 weights leave room for the full 2M context on one GPU
+          # (3.4M-token KV cache). The DFlash2 override still caps it at 1M.
+          - "--max-model-len"
+          - "2097152"
   bf16:
     precision: bf16
     # 129.6 GB × 1.2
@@ -97,9 +114,15 @@ guide: |
   Ripple decides per turn whether to reason, so `reasoning_content` is empty
   when it answers directly.
 
-  ## AMD (1x MI350X/MI355X, BF16)
+  ## AMD (1x MI350X/MI355X)
 
-  Use the BF16 checkpoint on one MI350X or MI355X.
+  ROCm has no native NVFP4 GEMM. On AMD the NVFP4 checkpoint's MLPs are
+  converted to MXFP4 at load time (`--quantization-config.targets`), which
+  runs on AITER's MXFP4 kernel. Attention stays BF16. Weights take about
+  53 GiB instead of 130 GB. This needs an image newer than v0.34.0 (the
+  conversion landed in vLLM #61620 after that release), hence `nightly` below.
+  To use the BF16 checkpoint instead, drop the `--quantization-config.targets`
+  flag and use `ricursiveAI/Ripple-65B-Preview` with the v0.34.0 image.
 
   ```bash
   docker run --device=/dev/kfd --device=/dev/dri --group-add video \
@@ -107,9 +130,10 @@ guide: |
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     -e VLLM_ROCM_USE_AITER=1 \
     -p 8000:8000 \
-    vllm/vllm-openai-rocm:v0.34.0 \
-    ricursiveAI/Ripple-65B-Preview \
+    vllm/vllm-openai-rocm:nightly \
+    ricursiveAI/Ripple-65B-Preview-NVFP4 \
     --tensor-parallel-size 1 \
+    --quantization-config.targets '{"*mlp*": "mxfp4"}' \
     --attention-backend ROCM_AITER_UNIFIED_ATTN \
     --reasoning-parser ripple \
     --enable-auto-tool-choice --tool-call-parser ripple \
@@ -117,9 +141,11 @@ guide: |
     --max-model-len 1048576
   ```
 
-  Cap `--max-model-len` at 1048576 on one GPU, with or without DFlash2: the
-  KV cache for the full 2,097,152-token context does not fit on one MI350X.
-  In client requests, set `"model"` to `ricursiveAI/Ripple-65B-Preview`.
+  With DFlash2, cap `--max-model-len` at 1048576 on one GPU, as in the command
+  above. Without DFlash2, the NVFP4 checkpoint serves the full 2,097,152-token
+  context on one MI355X (drop `--speculative-config` and `--max-model-len`). The
+  BF16 checkpoint needs the 1048576 cap with or without DFlash2.
+  In client requests, set `"model"` to the checkpoint you serve.
 
   ## Client usage
 
